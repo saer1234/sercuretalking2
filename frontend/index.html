@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Secure Chat (RSA + AES-GCM)</title>
+  <style>
+    :root { font-family: system-ui, Arial; }
+    body { margin: 0; background: #0b0f17; color: #e8eefc; }
+    .wrap { max-width: 1000px; margin: 0 auto; padding: 18px; }
+    .grid { display: grid; grid-template-columns: 320px 1fr; gap: 14px; }
+    .card { background: #101827; border: 1px solid #1e2a44; border-radius: 14px; padding: 14px; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    h2 { font-size: 14px; margin: 0 0 10px; color: #bcd1ff; }
+    label { font-size: 12px; color: #bcd1ff; display: block; margin: 10px 0 6px; }
+    input, textarea, button, select {
+      width: 100%;
+      box-sizing: border-box;
+      border-radius: 10px;
+      border: 1px solid #243455;
+      background: #0d1524;
+      color: #e8eefc;
+      padding: 10px;
+      outline: none;
+    }
+    textarea { min-height: 90px; resize: vertical; }
+    button { cursor: pointer; border: 1px solid #2d4575; background: #14325f; font-weight: 600; }
+    button:hover { background: #174076; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .small { font-size: 12px; color: #9fb6e6; line-height: 1.4; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #0d2444; border: 1px solid #244c8c; color: #bcd1ff; font-size: 12px; }
+    .log {
+      height: 420px; overflow: auto; padding: 10px;
+      background: #0a1120; border: 1px solid #1e2a44; border-radius: 12px;
+      font-size: 13px;
+    }
+    .msg { margin: 10px 0; }
+    .msg .meta { font-size: 11px; color: #9fb6e6; margin-bottom: 4px; }
+    .msg .bubble { display: inline-block; padding: 10px 12px; border-radius: 12px; background: #12284a; border: 1px solid #274b86; }
+    .msg.me .bubble { background: #163b2a; border-color: #2f8a5f; }
+    .msg.err .bubble { background: #3a1620; border-color: #8a2f4b; }
+    .footer { margin-top: 14px; display: grid; grid-template-columns: 1fr auto; gap: 10px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>🔐 Secure Chat (RSA-OAEP + AES-GCM)</h1>
+    <div class="grid">
+      <!-- LEFT: Setup -->
+      <div class="card">
+        <h2>Connection</h2>
+
+        <label>Backend Base URL</label>
+        <input id="apiBase" placeholder="http://127.0.0.1:8000" value="http://127.0.0.1:8000"/>
+
+        <label>WebSocket URL (auto from base)</label>
+        <input id="wsBase" placeholder="ws://127.0.0.1:8000" value="ws://127.0.0.1:8000"/>
+
+        <label>Your User ID</label>
+        <input id="myId" placeholder="alice" />
+
+        <div class="row" style="margin-top:10px;">
+          <button id="btnInit">Init / Load Keys</button>
+          <button id="btnConnect">Connect WS</button>
+        </div>
+
+        <div style="margin-top:10px;">
+          <span class="pill" id="status">Status: idle</span>
+        </div>
+        <div id="divBtnShowPrivateKey" style="margin-top:10px;display: none;">
+          <button id="btnShowPrivateKey">Show Private Key(DEV)</button>
+        </div>
+        <hr style="border:0;border-top:1px solid #1e2a44;margin:14px 0;">
+
+        <h2>Key info</h2>
+        <div class="small">Your public key fingerprint (share to verify):</div>
+        <div class="mono" id="fingerprint" style="margin-top:8px; word-break: break-all;">—</div>
+
+        <label style="margin-top:12px;">Recipient User ID</label>
+        <input id="toId" placeholder="bob" />
+
+        <div class="row" style="margin-top:10px;">
+          <button id="btnFetchKey">Fetch Recipient Key</button>
+          <button id="btnResetChatKey">Reset Chat AES Key</button>
+        </div>
+
+        <div class="small" style="margin-top:10px;">
+          Notes:
+          <ul>
+            <li>Private key stays in your browser (IndexedDB).</li>
+            <li>Server only relays ciphertext + wrapped AES keys.</li>
+            <li>If you change browser/device, keys change (unless you export/import keys).</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- RIGHT: Chat -->
+      <div class="card">
+        <h2>Chat</h2>
+        <div class="log" id="log"></div>
+
+        <div class="footer">
+          <textarea id="msg" placeholder="Type message..."></textarea>
+          <button id="btnSend" style="width:160px;">Send 🔒</button>
+        </div>
+
+        <div class="small" style="margin-top:10px;">
+          Incoming messages are decrypted locally. If you see “Decryption failed”, the AES key for this chat may not match (use Reset Chat AES Key).
+        </div>
+        <div style="display: flex; flex-direction: column;gap: 10px;">
+          <label style="margin-top:10px;font-size: large;" for="file">Attachment:</label>
+          <div style="display: inline-flex;gap:5px">
+            <input  id="file" type="file"/>
+            <button id="btnSendFile" style="width:100px;">Send File</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/** -----------------------------
+ * Utilities: Base64 / bytes
+ * ------------------------------*/
+const b64enc = (bytes) => btoa(String.fromCharCode(...bytes));
+const b64dec = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+
+function bufToHex(buffer) {
+  const b = new Uint8Array(buffer);
+  return [...b].map(x => x.toString(16).padStart(2,'0')).join('');
+}
+
+/** -----------------------------
+ * IndexedDB minimal wrapper
+ * ------------------------------*/
+const DB_NAME = "securechat-db";
+const DB_STORE = "keys";
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readonly");
+    const st = tx.objectStore(DB_STORE);
+    const req = st.get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    const st = tx.objectStore(DB_STORE);
+    const req = st.put(value, key);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/** -----------------------------
+ * Crypto: RSA + AES-GCM
+ * ------------------------------*/
+async function generateRSAKeyPair() {
+  return crypto.subtle.generateKey(
+    { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1,0,1]), hash: "SHA-256" },
+    true,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function exportPublicKeySPKI(publicKey) {
+  const spki = await crypto.subtle.exportKey("spki", publicKey);
+  return b64enc(new Uint8Array(spki));
+}
+
+async function exportPrivateKeyPKCS8(privateKey) {
+  const pkcs8 = await crypto.subtle.exportKey("pkcs8", privateKey);
+  return b64enc(new Uint8Array(pkcs8));
+}
+
+async function importPublicKeySPKI(b64) {
+  const bytes = b64dec(b64);
+  return crypto.subtle.importKey(
+    "spki",
+    bytes,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    true,
+    ["encrypt"]
+  );
+}
+
+async function importPrivateKeyPKCS8(b64) {
+  const bytes = b64dec(b64);
+  return crypto.subtle.importKey(
+    "pkcs8",
+    bytes,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    true,
+    ["decrypt"]
+  );
+}
+
+async function generateAESKey() {
+  return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+}
+
+async function aesEncrypt(aesKey, plaintext) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = new TextEncoder().encode(plaintext);
+  const ctBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, pt);
+  return { ivB64: b64enc(iv), ctB64: b64enc(new Uint8Array(ctBuf)) };
+}
+
+async function aesDecrypt(aesKey, ivB64, ctB64) {
+  const iv = b64dec(ivB64);
+  const ct = b64dec(ctB64);
+  const ptBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+  return new TextDecoder().decode(ptBuf);
+}
+
+async function wrapAESKeyWithRSA(recipientPublicKey, aesKey) {
+  const raw = await crypto.subtle.exportKey("raw", aesKey);
+  const wrapped = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, recipientPublicKey, raw);
+  return b64enc(new Uint8Array(wrapped));
+}
+
+async function unwrapAESKeyWithRSA(privateKey, wrappedB64) {
+  const wrappedBytes = b64dec(wrappedB64);
+  const raw = await crypto.subtle.decrypt({ name: "RSA-OAEP" }, privateKey, wrappedBytes);
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
+}
+
+async function fingerprintPublicKey(publicKeySpkiB64) {
+  const bytes = b64dec(publicKeySpkiB64);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = bufToHex(digest);
+  // pretty format
+  return hex.match(/.{1,4}/g).join(" ");
+}
+
+/** -----------------------------
+ * App state
+ * ------------------------------*/
+let myId = null;
+let rsaPublicKey = null;
+let rsaPrivateKey = null;
+let myPublicKeySpkiB64 = null;
+
+let ws = null;
+
+// Cache recipient public keys
+const recipientKeys = new Map(); // userId -> CryptoKey
+
+// Cache AES keys per "chat partner"
+const chatAES = new Map(); // toId -> CryptoKey
+
+// If we ever received a wrapped key from a sender, store per sender
+const incomingAES = new Map(); // fromId -> CryptoKey
+
+/** -----------------------------
+ * UI Helpers
+ * ------------------------------*/
+const $ = (id) => document.getElementById(id);
+
+function setStatus(text) {
+  $("status").textContent = "Status: " + text;
+}
+
+function addLog({ who, text, meta, kind ,fileDownloadHtml}) {
+  const log = $("log");
+  const item = document.createElement("div");
+  item.className = "msg" + (kind === "me" ? " me" : kind === "err" ? " err" : "");
+  item.innerHTML = `
+    <div class="meta">${meta || ""}</div>
+    <div class="bubble">${escapeHtml(text)}</div>
+  `;
+ if(fileDownloadHtml!==undefined){
+  const divFile= document.createElement("div");
+  divFile.className="bubble";
+  divFile.appendChild(fileDownloadHtml)
+    item.appendChild(divFile)
+ }
+  log.appendChild(item);
+  log.scrollTop = log.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"
+  }[c]));
+}
+
+
+function arrayBufferToB64OLD(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)));
+}
+
+
+function b64ToArrayBufferOLD(b64) {
+  const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  return bytes.buffer;
+}
+
+function arrayBufferToB64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000; // 32KB chunks
+  let binary = "";
+
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, chunk);
+  }
+  return btoa(binary);
+}
+
+function b64ToArrayBuffer(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+
+async function aesEncryptBytes(aesKey, bytesBuf) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ctBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, bytesBuf);
+  return { ivB64: b64enc(iv), ctB64: arrayBufferToB64(ctBuf) };
+}
+
+async function aesDecryptBytes(aesKey, ivB64, ctB64) {
+  const iv = b64dec(ivB64);
+  const ctBuf = b64ToArrayBuffer(ctB64);
+  const ptBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ctBuf);
+  return ptBuf; // ArrayBuffer
+}
+
+
+
+/** -----------------------------
+ * Backend calls
+ * ------------------------------*/
+async function apiPost(url, data) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type":"application/json" },
+    body: JSON.stringify(data)
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+async function apiGet(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+/** -----------------------------
+ * Actions
+ * ------------------------------*/
+async function initOrLoadKeys() {
+  myId = $("myId").value.trim();
+  if (!myId) {
+    alert("Please enter Your User ID (e.g., alice).");
+    return;
+  }
+
+  setStatus("loading keys...");
+
+  const privB64 = await idbGet(`priv:${myId}`);
+  const pubB64  = await idbGet(`pub:${myId}`);
+ 
+  if (privB64 && pubB64) {
+    rsaPrivateKey = await importPrivateKeyPKCS8(privB64);
+    rsaPublicKey = await importPublicKeySPKI(pubB64);
+    myPublicKeySpkiB64 = pubB64;
+    setStatus("keys loaded");
+  } else {
+    const kp = await generateRSAKeyPair();
+    rsaPublicKey = kp.publicKey;
+    rsaPrivateKey = kp.privateKey;
+
+    myPublicKeySpkiB64 = await exportPublicKeySPKI(rsaPublicKey);
+    const myPrivateKeyPkcs8B64 = await exportPrivateKeyPKCS8(rsaPrivateKey);
+    await idbSet(`pub:${myId}`, myPublicKeySpkiB64);
+    await idbSet(`priv:${myId}`, myPrivateKeyPkcs8B64);
+
+    setStatus("keys generated");
+  }
+  
+  $('divBtnShowPrivateKey').style.display="block";
+  $("btnShowPrivateKey").addEventListener("click", async()=>{
+    if(!rsaPrivateKey){
+      alert("Keys not loaded")
+      return;
+    }
+    const pkcs8= await crypto.subtle.exportKey("pkcs8",rsaPrivateKey);
+    const b64= btoa(String.fromCharCode(...new Uint8Array(pkcs8)));
+    console.log("PRIVATE KEY (DO NOT SHARE)")
+    console.log(b64)
+    alert("Private Key printed to browser console \n DO NOT share this key. \n This is for local debugging only.")
+
+  })
+
+
+  // show fingerprint
+  $("fingerprint").textContent = await fingerprintPublicKey(myPublicKeySpkiB64);
+
+    // register public key with backend
+  const base = $("apiBase").value.replace(/\/$/, "");
+  try {
+    await apiPost(`${base}/keys/${encodeURIComponent(myId)}`, { publicKeySpkiB64: myPublicKeySpkiB64 });
+    addLog({ kind:"me", meta:"System", text:`Public key registered for ${myId}` });
+  } catch (e) {
+    addLog({ kind:"err", meta:"System", text:`Failed to register key: ${e.message}` });
+  }
+}
+
+async function connectWS() {
+  myId = $("myId").value.trim();
+  if (!myId) { alert("Enter Your User ID first."); return; }
+  if (!rsaPrivateKey) { alert("Init / Load Keys first."); return; }
+
+  const wsBase = $("wsBase").value.replace(/\/$/, "");
+  const url = `${wsBase}/ws/${encodeURIComponent(myId)}`;
+
+  setStatus("connecting ws...");
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    setStatus("ws connected");
+    addLog({ meta:"System", text:`Connected as ${myId}` });
+  };
+
+  ws.onmessage = async (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+
+    // Expected:
+    // { from, to, iv, ciphertext, wrappedKey? }
+    const from = msg.from;
+    const ivB64 = msg.iv;
+    const ctB64 = msg.ciphertext;
+
+    try {
+      let aesKey = incomingAES.get(from);
+
+      // If message includes wrappedKey, unwrap it and store for this sender
+      if (msg.wrappedKey) {
+        aesKey = await unwrapAESKeyWithRSA(rsaPrivateKey, msg.wrappedKey);
+        incomingAES.set(from, aesKey);
+      }
+
+      if (!aesKey) throw new Error("No AES key yet. Sender must include wrappedKey at least once.");
+
+     // const plaintext = await aesDecrypt(aesKey, ivB64, ctB64);
+      if(msg.type==="file")
+      {
+        const plainBuff= await aesDecryptBytes(aesKey,ivB64,ctB64);
+        const blob= new Blob([plainBuff],{type:"application/octet-stream"});
+        const url= URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href=url;
+        a.download=msg.filename || "file";
+        a.textContent="Download Here!"
+       // document.body.appendChild(a)
+       // a.click()
+       // document.body.removeChild(a)
+       // URL.revokeObjectURL(url);
+        addLog({meta:`${from}-> you (file)`,text:`${msg.filename} (${msg.size} bytes) - click to download`,fileDownloadHtml:a});
+      }else{
+        const plaintext = await aesDecrypt(aesKey, ivB64, ctB64);
+        addLog({ meta:`${from} → you`, text: plaintext });
+      }
+      
+    } catch (e) {
+      addLog({ kind:"err", meta:`${msg.from} → you (decrypt error)`, text: e.message });
+    }
+  };
+
+  ws.onclose = () => {
+    setStatus("ws disconnected");
+    addLog({ meta:"System", text:`Disconnected.` });
+  };
+
+  ws.onerror = () => {
+    setStatus("ws error");
+  };
+}
+
+async function fetchRecipientKey() {
+  const toId = $("toId").value.trim();
+  if (!toId) { alert("Enter Recipient User ID."); return; }
+
+  const base = $("apiBase").value.replace(/\/$/, "");
+  setStatus("fetching recipient key...");
+
+  try {
+    const data = await apiGet(`${base}/keys/${encodeURIComponent(toId)}`);
+    if (!data.publicKeySpkiB64) throw new Error("Recipient has no registered key.");
+    const pub = await importPublicKeySPKI(data.publicKeySpkiB64);
+    recipientKeys.set(toId, pub);
+    setStatus("recipient key loaded");
+    addLog({ meta:"System", text:`Loaded public key for ${toId}` });
+  } catch (e) {
+    setStatus("failed");
+    addLog({ kind:"err", meta:"System", text:`Fetch key failed: ${e.message}` });
+  }
+}
+
+async function resetChatAESKey() {
+  const toId = $("toId").value.trim();
+  if (!toId) { alert("Enter Recipient User ID."); return; }
+  chatAES.delete(toId);
+  addLog({ meta:"System", text:`Reset AES session key for chat with ${toId}` });
+}
+
+async function sendMessage() {
+  if (!ws || ws.readyState !== 1) { alert("WebSocket not connected."); return; }
+  const toId = $("toId").value.trim();
+  if (!toId) { alert("Enter Recipient User ID."); return; }
+  if (!recipientKeys.has(toId)) { alert("Fetch Recipient Key first."); return; }
+
+  const text = $("msg").value.trim();
+  if (!text) return;
+
+  // AES key per chat partner
+  let aesKey = chatAES.get(toId);
+  let wrappedKey = null;
+
+  if (!aesKey) {
+    aesKey = await generateAESKey();
+    chatAES.set(toId, aesKey);
+    wrappedKey = await wrapAESKeyWithRSA(recipientKeys.get(toId), aesKey);
+  }
+
+  const { ivB64, ctB64 } = await aesEncrypt(aesKey, text);
+
+  const payload = {
+    from: myId,
+    to: toId,
+    iv: ivB64,
+    ciphertext: ctB64,
+    wrappedKey: wrappedKey // only included first time (or after reset)
+  };
+
+  ws.send(JSON.stringify(payload));
+  addLog({ kind:"me", meta:`you → ${toId}`, text });
+  $("msg").value = "";
+}
+$("btnSendFile").addEventListener("click", async () => {
+  if (!ws || ws.readyState !== 1) { alert("WebSocket not connected."); return; }
+
+  const toId = $("toId").value.trim();
+  if (!toId) { alert("Enter Recipient User ID."); return; }
+  if (!recipientKeys.has(toId)) { alert("Fetch Recipient Key first."); return; }
+
+  const fileInput = $("file");
+  if (!fileInput.files || fileInput.files.length === 0) {
+    alert("Choose a file first.");
+    return;
+  }
+
+  const file = fileInput.files[0];
+
+  // AES key per chat partner
+  let aesKey = chatAES.get(toId);
+  let wrappedKey = null;
+
+  if (!aesKey) {
+    aesKey = await generateAESKey();
+    chatAES.set(toId, aesKey);
+    wrappedKey = await wrapAESKeyWithRSA(recipientKeys.get(toId), aesKey);
+  }
+
+  // Read file bytes
+  const buf = await file.arrayBuffer();
+
+  // Encrypt file bytes
+  const { ivB64, ctB64 } = await aesEncryptBytes(aesKey, buf);
+
+  // Send over WS (base64 ciphertext)
+  const payload = {
+    type: "file",
+    from: myId,
+    to: toId,
+    filename: file.name,
+    mime: file.type || "application/octet-stream",
+    size: file.size,
+    iv: ivB64,
+    ciphertext: ctB64,
+    wrappedKey: wrappedKey // only first time
+  };
+
+  ws.send(JSON.stringify(payload));
+  addLog({ kind:"me", meta:`you → ${toId} (file)`, text:`Sent: ${file.name} (${file.size} bytes)` });
+
+  fileInput.value = "";
+});
+
+
+
+/** -----------------------------
+ * Bind UI events
+ * ------------------------------*/
+$("btnInit").addEventListener("click", initOrLoadKeys);
+$("btnConnect").addEventListener("click", connectWS);
+$("btnFetchKey").addEventListener("click", fetchRecipientKey);
+$("btnResetChatKey").addEventListener("click", resetChatAESKey);
+$("btnSend").addEventListener("click", sendMessage);
+
+$("msg").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendMessage();
+});
+</script>
+</body>
+</html>
+
